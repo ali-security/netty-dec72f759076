@@ -21,9 +21,74 @@ import org.junit.Test;
 import java.util.List;
 
 import static org.hamcrest.CoreMatchers.is;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThat;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 public class HttpHeadersTest {
+
+    @Test
+    public void requestLineTokenValidationMustRejectInvalidTokens() throws Exception {
+        String[] tokens = {
+                "http://localhost/\r\n",
+                "/r\r\n?q=1",
+                "http://localhost/\r\n?q=1",
+                "/r\r\n/?q=1",
+                "http://localhost/\r\n/?q=1",
+                "/r\r\n",
+                "http://localhost/ HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "/r HTTP/1.1\r\n\r\nPOST /p HTTP/1.1\r\n\r\n",
+                "GET ",
+                " GET",
+                "HTTP/ 1.1",
+                "HTTP/\r0.9",
+                "HTTP/\n1.1",
+                "/a\tHTTP/1.0",
+                "/admin\u0000/public",
+                "/a\u000Bb",
+                "/a\fb",
+                "/a\u001Bb",
+                "/a\u007Fb",
+        };
+        for (String token : tokens) {
+            assertFalse(token, HttpHeaders.isEncodingSafeStartLineToken(token));
+        }
+    }
+
+    @Test
+    public void requestLineTokenValidationMustAcceptValidTokens() {
+        assertTrue(HttpHeaders.isEncodingSafeStartLineToken("/path/to/resource?q=1&r=2"));
+        assertTrue(HttpHeaders.isEncodingSafeStartLineToken("http://localhost/é"));
+        assertTrue(HttpHeaders.isEncodingSafeStartLineToken(""));
+    }
+
+    @Test
+    public void requestLineTokenValidationMustRejectAllControlCharactersSpaceAndDel() {
+        for (char c = 0; c <= 0x20; c++) {
+            assertFalse("0x" + Integer.toHexString(c), HttpHeaders.isEncodingSafeStartLineToken("/a" + c + "b"));
+        }
+        assertFalse(HttpHeaders.isEncodingSafeStartLineToken("/a\u007Fb"));
+    }
+
+    @Test
+    public void defaultHttpRequestMustRejectControlCharactersInUri() {
+        String[] ctls = { "\t", "\u0000", "\u000B", "\f", "\u001B", "\u007F" };
+        for (String ctl : ctls) {
+            try {
+                new DefaultHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                fail("DefaultHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+            try {
+                new DefaultFullHttpRequest(HttpVersion.HTTP_1_1, HttpMethod.GET, "/a" + ctl + "HTTP/1.0");
+                fail("DefaultFullHttpRequest accepted 0x" + Integer.toHexString(ctl.charAt(0)));
+            } catch (IllegalArgumentException expected) {
+                // expected
+            }
+        }
+    }
 
     @Test
     public void testRemoveTransferEncodingIgnoreCase() {

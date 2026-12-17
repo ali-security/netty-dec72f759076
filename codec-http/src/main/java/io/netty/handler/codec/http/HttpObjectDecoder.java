@@ -249,11 +249,15 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         }
 
         switch (currentState) {
-            case SKIP_CONTROL_CHARS: {
-                if (!skipControlCharacters(buffer)) {
+            case SKIP_CONTROL_CHARS: try {
+                if (!skipControlCharacters(buffer, defaultStrictCRLFCheck)) {
                     return;
                 }
                 currentState = State.READ_INITIAL;
+                // fall-through
+            } catch (Exception e) {
+                out.add(invalidMessage(buffer, e));
+                return;
             }
             case READ_INITIAL: try {
                 AppendableCharSequence line = lineParser.parse(buffer, defaultStrictCRLFCheck);
@@ -369,6 +373,7 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
                 if (line == null) {
                     return;
                 }
+                checkChunkExtensions(line);
                 int chunkSize = getChunkSize(line.toString());
                 this.chunkSize = chunkSize;
                 if (chunkSize == 0) {
@@ -545,6 +550,26 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         return ret;
     }
 
+    private static void checkChunkExtensions(AppendableCharSequence line) {
+        final int length = line.length();
+        int extensionsStart = -1;
+        for (int i = 0; i < length; i++) {
+            if (line.charAt(i) == ';') {
+                extensionsStart = i;
+                break;
+            }
+        }
+        if (extensionsStart == -1) {
+            return;
+        }
+        HttpChunkLineValidatingByteProcessor processor = new HttpChunkLineValidatingByteProcessor();
+        for (int i = 0; i < length; i++) {
+            // The line parser stores every octet as (char) byte, so this cast restores the original octet.
+            processor.process((byte) line.charAt(i));
+        }
+        processor.finish();
+    }
+
     private HttpContent invalidChunk(ByteBuf in, Exception cause) {
         currentState = State.BAD_MESSAGE;
 
@@ -559,19 +584,33 @@ public abstract class HttpObjectDecoder extends ByteToMessageDecoder {
         return chunk;
     }
 
-    private static boolean skipControlCharacters(ByteBuf buffer) {
+    /**
+     * Skips the characters preceding the initial line.
+     * <p>
+     * When <em>strict line parsing</em> is enabled ({@code strictCRLFCheck != null}), only CR LF characters may
+     * precede the initial line, and any other ISO control character found before it is rejected.
+     * When <em>strict line parsing</em> is disabled, any ISO control and whitespace characters are ignored.
+     * <p>
+     * See <a href="https://datatracker.ietf.org/doc/html/rfc9112#section-2.2-6">RFC 9112 Section 2.2</a>.
+     */
+    private static boolean skipControlCharacters(ByteBuf buffer, Runnable strictCRLFCheck) {
         boolean skiped = false;
         final int wIdx = buffer.writerIndex();
         int rIdx = buffer.readerIndex();
         while (wIdx > rIdx) {
             int c = buffer.getUnsignedByte(rIdx++);
-            if (!Character.isISOControl(c) && !Character.isWhitespace(c)) {
+            if (strictCRLFCheck != null ? c != HttpConstants.CR && c != HttpConstants.LF
+                    : !Character.isISOControl(c) && !Character.isWhitespace(c)) {
                 rIdx--;
                 skiped = true;
                 break;
             }
         }
         buffer.readerIndex(rIdx);
+        if (skiped && strictCRLFCheck != null && Character.isISOControl(buffer.getUnsignedByte(rIdx))) {
+            // A non CR LF control character preceding the initial line.
+            strictCRLFCheck.run();
+        }
         return skiped;
     }
 

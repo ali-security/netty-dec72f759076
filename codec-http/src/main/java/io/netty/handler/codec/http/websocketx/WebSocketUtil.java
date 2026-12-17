@@ -18,7 +18,10 @@ package io.netty.handler.codec.http.websocketx;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.Unpooled;
 import io.netty.handler.codec.base64.Base64;
+import io.netty.handler.codec.http.HttpHeaders;
 import io.netty.util.CharsetUtil;
+import io.netty.util.internal.StringUtil;
+
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 
@@ -26,6 +29,21 @@ import java.security.NoSuchAlgorithmException;
  * A utility class mainly for use by web sockets
  */
 final class WebSocketUtil {
+
+    /**
+     * Returns {@code true} if one of the comma-separated values of the header {@code name} is equal to
+     * {@code token}, ignoring case and surrounding whitespace.
+     */
+    static boolean containsHeaderToken(HttpHeaders headers, String name, String token) {
+        for (String value : headers.getAll(name)) {
+            for (String part : StringUtil.split(value, ',')) {
+                if (part.trim().equalsIgnoreCase(token)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     /**
      * Performs a MD5 hash on the specified data

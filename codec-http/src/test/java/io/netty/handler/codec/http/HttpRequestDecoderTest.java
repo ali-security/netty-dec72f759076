@@ -24,6 +24,7 @@ import io.netty.util.CharsetUtil;
 import io.netty.util.ReferenceCountUtil;
 import org.junit.Test;
 
+import java.util.Arrays;
 import java.util.List;
 
 import static org.hamcrest.CoreMatchers.*;
@@ -219,6 +220,102 @@ public class HttpRequestDecoderTest {
 
         assertFalse(channel.finish());
         assertNull(channel.readInbound());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesPrecedingRequestLineAreRejected() {
+        // RFC 9112 §2.2: servers SHOULD ignore "at least one empty line (CRLF)" before the
+        // request-line.  Non-CRLF control bytes are not part of this robustness allowance
+        // and must not be silently swallowed.
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+
+        ByteBuf buf = Unpooled.buffer();
+        buf.writeByte(0x00);   // NUL  — not an empty CRLF line
+        buf.writeByte(0x01);   // SOH  — not an empty CRLF line
+        buf.writeBytes(
+                "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".getBytes(CharsetUtil.US_ASCII));
+
+        channel.writeInbound(buf);
+        HttpRequest req = (HttpRequest) channel.readInbound();
+
+        DecoderResult decoderResult = req.getDecoderResult();
+        assertTrue("Non-CRLF control bytes before the request-line must not be silently skipped",
+                decoderResult.isFailure());
+        assertThat(decoderResult.cause(), instanceOf(InvalidLineSeparatorException.class));
+
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesAfterEmptyLinesPrecedingRequestLineAreRejected() {
+        // The empty CRLF lines and the control byte arrive in separate reads.
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertFalse(channel.writeInbound(Unpooled.copiedBuffer("\r\n\r\n", CharsetUtil.US_ASCII)));
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(
+                "\tGET / HTTP/1.1\r\nHost: example.com\r\n\r\n", CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertTrue(req.getDecoderResult().isFailure());
+        assertThat(req.getDecoderResult().cause(), instanceOf(InvalidLineSeparatorException.class));
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testNonCrlfControlBytesPrecedingPipelinedRequestLineAreRejected() {
+        // A control byte smuggled in front of a pipelined request must not be silently dropped.
+        String requestStr = "GET /first HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n" +
+                "\u000bGET /second HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest first = (HttpRequest) channel.readInbound();
+        assertFalse(first.getDecoderResult().isFailure());
+        assertEquals("/first", first.getUri());
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        HttpRequest second = (HttpRequest) channel.readInbound();
+        assertTrue(second.getDecoderResult().isFailure());
+        assertThat(second.getDecoderResult().cause(), instanceOf(InvalidLineSeparatorException.class));
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testEmptyLinesPrecedingRequestLineAreIgnored() {
+        String requestStr = "\r\n\r\n" +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertFalse(req.getDecoderResult().isFailure());
+        assertEquals("/some/path", req.getUri());
+        assertEquals("example.com", req.headers().get(HttpHeaders.Names.HOST));
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void testControlBytesPrecedingRequestLineIgnoredWithoutStrictLineParsing() {
+        String requestStr = "\u0000\u0001\t \r\n" +
+                "GET /some/path HTTP/1.1\r\n" +
+                "Host: example.com\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(
+                new HttpRequestDecoder(HttpObjectDecoder.RFC9112_TRANSFER_ENCODING, false));
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest req = (HttpRequest) channel.readInbound();
+        assertFalse(req.getDecoderResult().isFailure());
+        assertEquals("/some/path", req.getUri());
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertFalse(last.getDecoderResult().isFailure());
+        last.release();
+        assertNull(channel.readInbound());
+        assertFalse(channel.finish());
     }
 
     @Test
@@ -915,6 +1012,216 @@ public class HttpRequestDecoderTest {
         assertThat(decoderResult.cause(), instanceOf(InvalidChunkTerminationException.class));
         content.release();
         assertNull(channel.readInbound());
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void mustParsedChunkExtensionsWithQuotedStrings() throws Exception {
+        // See full explanation: https://w4ke.info/2025/10/29/funky-chunks-2.html
+        String requestStr = "GET /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\" ;\t\"\r\n" + // chunk extension quote end
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        HttpContent content = (HttpContent) channel.readInbound();
+        DecoderResult decoderResult = content.getDecoderResult();
+        assertFalse(decoderResult.isFailure()); // And we parse the chunk.
+        content.release();
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertEquals(0, last.content().readableBytes());
+        last.release();
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithLineBreaksInQuotedStrings() throws Exception {
+        // See full explanation: https://w4ke.info/2025/10/29/funky-chunks-2.html
+        String requestStr = "GET /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\"\r\n" + // chunk extension quote start
+                "X\r\n" +
+                "0\r\n\r\n" +
+                "GET /two HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "\"\r\n" + // chunk extension quote end
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        HttpContent content = (HttpContent) channel.readInbound();
+        DecoderResult decoderResult = content.getDecoderResult();
+        assertTrue(decoderResult.isFailure()); // Chunk extension is not allowed to contain line breaks.
+        assertThat(decoderResult.cause(), instanceOf(InvalidChunkExtensionException.class));
+        content.release();
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void mustParseChunkExtensionsWithQuotedStringsAndEscapes() throws Exception {
+        // See full explanation: https://w4ke.info/2025/10/29/funky-chunks-2.html
+        String requestStr = "GET /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\" \\\";\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        HttpContent content = (HttpContent) channel.readInbound();
+        DecoderResult decoderResult = content.getDecoderResult();
+        assertFalse(decoderResult.isFailure()); // And we parse the chunk.
+        content.release();
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertEquals(0, last.content().readableBytes());
+        last.release();
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void mustParseMultipleChunkExtensionsWithTokenValues() throws Exception {
+        // Regression: the old Match-based state machine had ';' (0x3B) missing from the
+        // exclusion set in ChunkExtValToken, so ';' was treated as a token character
+        // instead of starting a new extension.  This caused valid multi-extension lines
+        // like ";name1=val1;name2=val2" to be rejected with InvalidChunkExtensionException.
+        String requestStr = "GET / HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;name1=val1;name2=val2\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure());
+        HttpContent content = (HttpContent) channel.readInbound();
+        if (content.getDecoderResult().isFailure()) {
+            content.getDecoderResult().cause().printStackTrace();
+        }
+        assertFalse(content.getDecoderResult().isFailure()); // Must accept valid multi-extension token values.
+        content.release();
+        LastHttpContent last = (LastHttpContent) channel.readInbound();
+        assertEquals(0, last.content().readableBytes());
+        last.release();
+        assertFalse(channel.finish());
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedLineBreakInQuotedStrings() throws Exception {
+        // See full explanation: https://w4ke.info/2025/10/29/funky-chunks-2.html
+        String requestStr = "GET /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\" \\\n;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        HttpContent content = (HttpContent) channel.readInbound();
+        DecoderResult decoderResult = content.getDecoderResult();
+        assertTrue(decoderResult.isFailure()); // Chunk extension is not allowed to contain line breaks.
+        assertThat(decoderResult.cause(), instanceOf(InvalidChunkExtensionException.class));
+        content.release();
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void mustRejectChunkExtensionsWithEscapedCarriageReturnInQuotedStrings() throws Exception {
+        // See full explanation: https://w4ke.info/2025/10/29/funky-chunks-2.html
+        String requestStr = "GET /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                "1;a=\" \\\r;\t\"\r\n" +
+                "Y\r\n" +
+                "0\r\n" +
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        HttpContent content = (HttpContent) channel.readInbound();
+        DecoderResult decoderResult = content.getDecoderResult();
+        assertTrue(decoderResult.isFailure()); // Chunk extension is not allowed to contain carraige return.
+        assertThat(decoderResult.cause(), instanceOf(InvalidChunkExtensionException.class));
+        content.release();
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void lineLengthRestrictionMustNotApplyToChunkContents() throws Exception {
+        char[] chars = new char[10000];
+        Arrays.fill(chars, 'a');
+        String requestContent = new String(chars);
+        String requestStr = "POST /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n\r\n" +
+                Integer.toHexString(chars.length) + "\r\n" +
+                requestContent + "\r\n" +
+                "0\r\n\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers just fine.
+        assertTrue(request.headers().names().contains("Transfer-Encoding"));
+        assertTrue(request.headers().contains("Transfer-Encoding", "chunked", false));
+        int contentLength = 0;
+        HttpContent content;
+        do {
+            content = (HttpContent) channel.readInbound();
+            DecoderResult decoderResult = content.getDecoderResult();
+            if (decoderResult.cause() != null) {
+                throw new Exception(decoderResult.cause());
+            }
+            assertFalse(decoderResult.isFailure()); // And we parse the chunk.
+            contentLength += content.content().readableBytes();
+            content.release();
+        } while (!(content instanceof LastHttpContent));
+        assertEquals(chars.length, contentLength);
+        assertFalse(channel.finish()); // And there are no other chunks parsed.
+    }
+
+    @Test
+    public void mustRejectChunkSizeWithNonHexadecimalCharacters() throws Exception {
+        String requestStr = "POST /one HTTP/1.1\r\n" +
+                "Host: localhost\r\n" +
+                "Transfer-Encoding: chunked\r\n" +
+                "\r\n" +
+                "test\r\n\r\n" + // chunk extension quote start
+                "\r\n";
+        EmbeddedChannel channel = new EmbeddedChannel(new HttpRequestDecoder());
+        assertTrue(channel.writeInbound(Unpooled.copiedBuffer(requestStr, CharsetUtil.US_ASCII)));
+        HttpRequest request = (HttpRequest) channel.readInbound();
+        assertFalse(request.getDecoderResult().isFailure()); // We parse the headers
+        HttpContent content = (HttpContent) channel.readInbound();
+        assertTrue(content.getDecoderResult().isFailure());
+        assertThat(content.getDecoderResult().cause(), instanceOf(NumberFormatException.class));
         assertFalse(channel.finish());
     }
 

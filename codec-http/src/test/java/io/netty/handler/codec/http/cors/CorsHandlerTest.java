@@ -23,6 +23,7 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponse;
+import io.netty.util.ReferenceCountUtil;
 import org.junit.Test;
 
 import java.util.Arrays;
@@ -35,6 +36,8 @@ import static io.netty.handler.codec.http.HttpResponseStatus.OK;
 import static io.netty.handler.codec.http.HttpVersion.*;
 import static org.hamcrest.CoreMatchers.*;
 import static org.hamcrest.MatcherAssert.*;
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
 
 public class CorsHandlerTest {
 
@@ -260,6 +263,35 @@ public class CorsHandlerTest {
         request.headers().set(ORIGIN, "http://localhost:8888");
         channel.writeInbound(request);
         assertThat(request.refCnt(), is(0));
+    }
+
+    @Test
+    public void shortCircuitWithNullOriginNotAllowedShouldBeForbidden() {
+        final CorsConfig config = CorsConfig.withOrigin("http://localhost:8080").shortCurcuit().build();
+        final HttpResponse response = simpleRequest(config, "null");
+        assertEquals(FORBIDDEN, response.getStatus());
+        assertTrue(ReferenceCountUtil.release(response));
+    }
+
+    @Test
+    public void shortCircuitWithNullOriginAllowedShouldSucceed() {
+        final CorsConfig config = CorsConfig.withOrigin("http://localhost:8080").allowNullOrigin().shortCurcuit()
+                .build();
+        final HttpResponse response = simpleRequest(config, "null");
+        assertEquals(OK, response.getStatus());
+        assertEquals("*", response.headers().get(ACCESS_CONTROL_ALLOW_ORIGIN));
+        assertTrue(ReferenceCountUtil.release(response));
+    }
+
+    @Test
+    public void shortCircuitWithNullOriginAllowedShouldStillForbidUnlistedOrigin() {
+        // With allowNullOrigin() set, the config must not be handed to an arbitrary origin:
+        // an unlisted origin still has to be short-circuited with 403.
+        final CorsConfig config = CorsConfig.withOrigin("http://localhost:8080").allowNullOrigin().shortCurcuit()
+                .build();
+        final HttpResponse response = simpleRequest(config, "http://evil.com");
+        assertEquals(FORBIDDEN, response.getStatus());
+        assertTrue(ReferenceCountUtil.release(response));
     }
 
     private static HttpResponse simpleRequest(final CorsConfig config, final String origin) {

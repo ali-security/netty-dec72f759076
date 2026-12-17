@@ -45,6 +45,9 @@ import java.util.List;
  */
 public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObject> {
 
+    // Bounds each inflate step: deflate expands at most ~1032:1, so one slice yields at most ~1 MiB.
+    private static final int MAX_DECODER_INPUT_SLICE = 1024;
+
     private EmbeddedChannel decoder;
     private boolean continueResponse;
 
@@ -56,7 +59,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 continueResponse = true;
             }
             // 100-continue response must be passed through.
-            out.add(ReferenceCountUtil.retain(msg));
+            ctx.fireChannelRead(ReferenceCountUtil.retain(msg));
             return;
         }
 
@@ -65,7 +68,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 continueResponse = false;
             }
             // 100-continue response must be passed through.
-            out.add(ReferenceCountUtil.retain(msg));
+            ctx.fireChannelRead(ReferenceCountUtil.retain(msg));
             return;
         }
 
@@ -87,7 +90,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 if (message instanceof HttpContent) {
                     ((HttpContent) message).retain();
                 }
-                out.add(message);
+                ctx.fireChannelRead(message);
                 return;
             }
 
@@ -125,38 +128,38 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 }
                 copy.headers().set(message.headers());
                 copy.setDecoderResult(message.getDecoderResult());
-                out.add(copy);
+                ctx.fireChannelRead(copy);
             } else {
-                out.add(message);
+                ctx.fireChannelRead(message);
             }
         }
 
         if (msg instanceof HttpContent) {
             final HttpContent c = (HttpContent) msg;
             if (decoder == null) {
-                out.add(c.retain());
+                ctx.fireChannelRead(c.retain());
             } else {
-                decodeContent(c, out);
+                decodeContent(ctx, c);
             }
         }
     }
 
-    private void decodeContent(HttpContent c, List<Object> out) {
+    private void decodeContent(ChannelHandlerContext ctx, HttpContent c) {
         ByteBuf content = c.content();
 
-        decode(content, out);
+        decode(ctx, content);
 
-        if (c instanceof LastHttpContent) {
-            finishDecode(out);
+        if (c instanceof LastHttpContent && decoder != null) {
+            finishDecode(ctx);
 
             LastHttpContent last = (LastHttpContent) c;
             // Generate an additional chunk if the decoder produced
             // the last product on closure,
             HttpHeaders headers = last.trailingHeaders();
             if (headers.isEmpty()) {
-                out.add(LastHttpContent.EMPTY_LAST_CONTENT);
+                ctx.fireChannelRead(LastHttpContent.EMPTY_LAST_CONTENT);
             } else {
-                out.add(new ComposedLastHttpContent(headers));
+                ctx.fireChannelRead(new ComposedLastHttpContent(headers));
             }
         }
     }
@@ -214,20 +217,31 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
         }
     }
 
-    private void decode(ByteBuf in, List<Object> out) {
-        // call retain here as it will call release after its written to the channel
-        decoder.writeInbound(in.retain());
-        fetchDecoderOutput(out);
-    }
-
-    private void finishDecode(List<Object> out) {
-        if (decoder.finish()) {
-            fetchDecoderOutput(out);
+    /**
+     * The zlib decoders inflate a whole input buffer into one output buffer, so feed them bounded slices and pass
+     * each slice's output on before the next one is inflated.
+     */
+    private void decode(ChannelHandlerContext ctx, ByteBuf in) {
+        int index = in.readerIndex();
+        final int end = in.writerIndex();
+        while (index < end && decoder != null) {
+            int length = Math.min(end - index, MAX_DECODER_INPUT_SLICE);
+            // call retain here as it will call release after its written to the channel
+            decoder.writeInbound(in.slice(index, length).retain());
+            index += length;
+            fetchDecoderOutput(ctx, decoder);
         }
-        decoder = null;
     }
 
-    private void fetchDecoderOutput(List<Object> out) {
+    private void finishDecode(ChannelHandlerContext ctx) {
+        EmbeddedChannel decoder = this.decoder;
+        this.decoder = null;
+        if (decoder.finish()) {
+            fetchDecoderOutput(ctx, decoder);
+        }
+    }
+
+    private static void fetchDecoderOutput(ChannelHandlerContext ctx, EmbeddedChannel decoder) {
         for (;;) {
             ByteBuf buf = (ByteBuf) decoder.readInbound();
             if (buf == null) {
@@ -237,7 +251,7 @@ public abstract class HttpContentDecoder extends MessageToMessageDecoder<HttpObj
                 buf.release();
                 continue;
             }
-            out.add(new DefaultHttpContent(buf));
+            ctx.fireChannelRead(new DefaultHttpContent(buf));
         }
     }
 }
